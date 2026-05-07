@@ -1,0 +1,28 @@
+# Embedding sidecar for the scoring pipeline (handoff #006).
+#
+# Spin up with:
+#   docker compose up embeddings -d
+#
+# First boot pulls the bge-m3 weights (~2GB) and warms the model — give it
+# 30-60s before issuing the first request. Persistent cache lives under
+# `data/tei-cache/` so subsequent boots are fast.
+
+services:
+  embeddings:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.6
+    container_name: openjob-embeddings
+    command: >
+      --model-id BAAI/bge-m3
+      --pooling cls
+      --max-batch-tokens 16384
+    ports:
+      - "8080:80"
+    volumes:
+      - ./data/tei-cache:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped

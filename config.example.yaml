@@ -133,6 +133,31 @@ ai:
   backend: "stub"
   reset_after_calls: 20            # only used by claude_sdk
 
+# Scoring engine (handoff #006).
+#   heuristic — legacy keyword-coverage scorer. Default.
+#   embedding — semantic similarity against facts.yaml; needs the embeddings
+#               sidecar (docker compose up embeddings -d) or backend: "local".
+scoring:
+  engine: "heuristic"
+  matched_threshold: 0.55          # ≥ this similarity counts as a matched fact
+  gap_threshold: 0.40              # < this similarity counts as a gap
+  rubric_top_fraction: 0.30        # rubric LLM (handoff #007) runs on top X%
+  rubric_enabled: false            # opt in to the rubric stage
+
+embeddings:
+  enabled: false
+  # Backends:
+  #   tei    — HuggingFace TEI sidecar (default; see docker-compose.yml)
+  #   local  — sentence-transformers in-process (slower; needs the [scoring] extra)
+  #   stub   — deterministic hashed vectors (tests / CI only)
+  backend: "tei"
+  base_url: "http://localhost:8080/v1/embeddings"
+  model: "BAAI/bge-m3"
+  dim: 1024
+  batch_size: 32
+  chunk_min_chars: 30
+  chunk_max_chars: 600
+
 google:
   # OAuth credential locations. Both gitignored.
   # - credentials_path: download from Google Cloud Console -> APIs & Services

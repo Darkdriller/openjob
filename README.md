@@ -42,6 +42,28 @@ For browser autofill: `uv pip install -e ".[browser]" && playwright install chro
 
 For LaTeX compile: install MacTeX or BasicTeX so `latexmk` is on PATH.
 
+### Run with embeddings (semantic scoring)
+
+The default scorer is keyword-coverage. Switch on the embedding scorer
+(BAAI/bge-m3 against your `facts.yaml`):
+
+```sh
+docker compose up embeddings -d         # ~30-60s on first boot to warm bge-m3
+# in config.yaml:
+#   scoring: { engine: "embedding" }
+#   embeddings: { backend: "tei" }      # already the default
+job-agent rank                          # re-score the queue using cosines
+job-agent inspect <id>                  # see matched_facts + gaps
+```
+
+The breakdown (matched_facts, gaps, optional rubric output) lives in the new
+`job_score_breakdown` table. Visa, language, location-country, and
+excluded-keyword hard gates run first via the disqualifier engine and short-
+circuit jobs to `decision_status=rejected_by_disqualifier`.
+
+To run without docker, install `[scoring]` extras and set
+`embeddings.backend: "local"` (slower; downloads bge-m3 on first use).
+
 ## Safety defaults
 
 - Pause before final submit.

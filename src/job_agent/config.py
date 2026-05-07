@@ -128,6 +128,41 @@ class AICfg:
 
 
 @dataclass
+class EmbeddingsCfg:
+    """Embedding backend (handoff #006).
+
+    Used by the embedding scorer to convert facts and JD chunks into
+    vectors. The default backend is a sidecar TEI container; `local` uses
+    in-process sentence-transformers (dev only, behind the [scoring] extra).
+    """
+
+    enabled: bool = False
+    backend: str = "tei"           # "tei" | "local" | "stub"
+    base_url: str = "http://localhost:8080/v1/embeddings"
+    model: str = "BAAI/bge-m3"
+    dim: int = 1024
+    batch_size: int = 32
+    chunk_max_chars: int = 600
+    chunk_min_chars: int = 30
+
+
+@dataclass
+class ScoringCfg:
+    """Scoring engine selection (handoff #006).
+
+    `engine="heuristic"` keeps the legacy `score_job` path. `engine="embedding"`
+    routes through `filtering/embedding.py` which uses the configured
+    embeddings backend.
+    """
+
+    engine: str = "heuristic"      # "heuristic" | "embedding"
+    matched_threshold: float = 0.55
+    gap_threshold: float = 0.40
+    rubric_top_fraction: float = 0.30
+    rubric_enabled: bool = False
+
+
+@dataclass
 class Config:
     user: UserCfg = field(default_factory=UserCfg)
     targets: TargetsCfg = field(default_factory=TargetsCfg)
@@ -139,6 +174,8 @@ class Config:
     schedule: ScheduleCfg = field(default_factory=ScheduleCfg)
     ai: AICfg = field(default_factory=AICfg)
     google: GoogleAuthCfg = field(default_factory=GoogleAuthCfg)
+    embeddings: EmbeddingsCfg = field(default_factory=EmbeddingsCfg)
+    scoring: ScoringCfg = field(default_factory=ScoringCfg)
 
     @property
     def expanded_drive_folder(self) -> Path:
@@ -190,6 +227,8 @@ def load_config(path: str | Path) -> Config:
     schedule = _section(raw, "schedule")
     ai = _section(raw, "ai")
     google_raw = _section(raw, "google") if "google" in raw else {}
+    embeddings_raw = _section(raw, "embeddings") if "embeddings" in raw else {}
+    scoring_raw = _section(raw, "scoring") if "scoring" in raw else {}
     return Config(
         user=UserCfg(**user),
         targets=TargetsCfg(boards=BoardsCfg(**boards_raw), **targets_raw),
@@ -201,6 +240,8 @@ def load_config(path: str | Path) -> Config:
         schedule=ScheduleCfg(**schedule),
         ai=AICfg(**ai),
         google=GoogleAuthCfg(**google_raw),
+        embeddings=EmbeddingsCfg(**embeddings_raw),
+        scoring=ScoringCfg(**scoring_raw),
     )
 
 

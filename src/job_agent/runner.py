@@ -27,9 +27,9 @@ from .collectors import ashby, greenhouse, lever, workday
 from .config import load_config, load_facts
 from .db import (
     connect, init_db, list_jobs, log_audit, replace_disqualifiers,
-    update_job_filter_results, upsert_job,
+    update_job_filter_results, upsert_job, upsert_score_breakdown,
 )
-from .filtering.disqualifiers import disqualify
+from .filtering.disqualifiers import disqualify, serialize_disqualifiers
 from .filtering.ranking import score_job
 from .filtering.visa import classify_visa_verdict
 from .models import Job
@@ -73,6 +73,13 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
     init_db()
     started = datetime.utcnow().isoformat(timespec="seconds")
     summary = RunSummary(started_at=started, finished_at=started)
+
+    # Lazily build the embedding client so the heuristic path stays
+    # zero-cost (no httpx connect, no model load).
+    embed_client = None
+    if (cfg.scoring.engine or "heuristic") == "embedding":
+        from .embeddings.client import build_client
+        embed_client = build_client(cfg.embeddings)
 
     new_jobs: list[Job] = []
     boards = cfg.targets.boards
@@ -147,8 +154,48 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
             if not dry_run:
                 replace_disqualifiers(conn, job.id, [])
 
-            # 3. Heuristic scorer (engine="heuristic" path; embedding lands in #006).
-            score, why = score_job(job, cfg, fb)
+            # 3. Score: either heuristic (legacy) or embedding (engine flag).
+            if embed_client is not None:
+                from .filtering.embedding import (
+                    breakdown_to_json, embedding_score,
+                )
+                try:
+                    breakdown = embedding_score(
+                        job, fb, conn, cfg,
+                        facts_path=facts_path, client=embed_client,
+                    )
+                except Exception as e:
+                    summary.errors.append(f"embedding_score #{job.id}: {e}")
+                    if not dry_run:
+                        update_job_filter_results(
+                            conn, job.id,
+                            visa_status=visa, match_score=0.0,
+                            score_explanation=f"embedding_score failed: {e}",
+                            decision_status="failed",
+                        )
+                    summary.rescored += 1
+                    continue
+                score = round(breakdown.score * 100, 1)
+                why = (
+                    f"emb={breakdown.score:.2f} matched={len(breakdown.matched)} "
+                    f"gaps={len(breakdown.gaps)}"
+                )
+                if breakdown.note:
+                    why += f"; {breakdown.note}"
+                if not dry_run:
+                    matched_json, gaps_json = breakdown_to_json(breakdown)
+                    upsert_score_breakdown(
+                        conn,
+                        job_id=job.id,
+                        facts_sha=breakdown.facts_sha,
+                        embedding_score=breakdown.score,
+                        matched_facts=matched_json,
+                        gaps=gaps_json,
+                        disqualifiers=serialize_disqualifiers(disq),
+                    )
+            else:
+                score, why = score_job(job, cfg, fb)
+
             if score < min_score:
                 decision = "rejected_by_filter"
                 why = (why or "") + f"; below minimum_match_score ({min_score})"
