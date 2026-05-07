@@ -107,13 +107,15 @@ def queue_cmd(ctx: click.Context, limit: int, min_score: float | None, decision_
 @click.pass_context
 def inspect_cmd(ctx: click.Context, job_id: int) -> None:
     """Show full job details and match reasons."""
-    from .db import connect, get_job
+    from .db import connect, get_job, get_score_breakdown, list_disqualifiers
 
     with connect() as conn:
         job = get_job(conn, job_id)
-    if not job:
-        click.echo(f"no job with id={job_id}", err=True)
-        sys.exit(1)
+        if not job:
+            click.echo(f"no job with id={job_id}", err=True)
+            sys.exit(1)
+        disqualifiers = list_disqualifiers(conn, job_id)
+        breakdown = get_score_breakdown(conn, job_id)
     click.echo(f"#{job.id} {job.company} — {job.title}")
     click.echo(f"  url:       {job.url}")
     click.echo(f"  location:  {job.location_text} ({job.country}, remote={job.remote_policy})")
@@ -122,6 +124,43 @@ def inspect_cmd(ctx: click.Context, job_id: int) -> None:
     click.echo(f"  visa:      {job.visa_status}")
     click.echo(f"  location:  {job.location_status}")
     click.echo(f"  decision:  {job.decision_status}")
+    if disqualifiers:
+        click.echo("")
+        click.echo("--- disqualifiers ---")
+        for d in disqualifiers:
+            click.echo(f"  [{d.kind}] {d.detail}  (source: {d.source})")
+    if breakdown:
+        click.echo("")
+        click.echo("--- score breakdown ---")
+        click.echo(f"  embedding_score: {breakdown['embedding_score']:.3f}")
+        if breakdown.get("rubric_score") is not None:
+            click.echo(f"  rubric_score:    {breakdown['rubric_score']:.3f}")
+        if breakdown.get("final_score") is not None:
+            click.echo(f"  final_score:     {breakdown['final_score']:.3f}")
+        if breakdown.get("location_verdict"):
+            click.echo(
+                f"  location:        {breakdown['location_verdict']} — "
+                f"{breakdown.get('location_reason', '')}"
+            )
+        matched = breakdown.get("matched_facts", []) or []
+        gaps = breakdown.get("gaps", []) or []
+        if matched:
+            click.echo("  matched_facts (top 5):")
+            for m in matched[:5]:
+                req = (m.get("requirement") or m.get("chunk") or "")[:80]
+                click.echo(
+                    f"    - {m.get('fact_id', '?')}  "
+                    f"sim={m.get('similarity', 0):.2f}  «{req}»"
+                )
+        if gaps:
+            click.echo("  gaps (top 5):")
+            for g in gaps[:5]:
+                req = (g.get("requirement") or g.get("chunk") or "")[:80]
+                click.echo(
+                    f"    - sim={g.get('best_similarity', 0):.2f}  «{req}»"
+                )
+        if breakdown.get("rubric_notes"):
+            click.echo(f"  notes:           {breakdown['rubric_notes']}")
     click.echo("")
     click.echo("--- description ---")
     click.echo(job.description_text[:2000])
@@ -132,26 +171,44 @@ def inspect_cmd(ctx: click.Context, job_id: int) -> None:
 def rank_cmd(ctx: click.Context) -> None:
     """Re-score and re-filter all collected jobs against current config."""
     from .config import load_config, load_facts
-    from .db import connect, list_jobs, update_job_filter_results
-    from .filtering.location import classify_location
+    from .db import (
+        connect, list_jobs, replace_disqualifiers, update_job_filter_results,
+    )
+    from .filtering.disqualifiers import disqualify
     from .filtering.ranking import score_job
-    from .filtering.visa import classify_visa
+    from .filtering.visa import classify_visa_verdict
 
     cfg = load_config(ctx.obj["config_path"])
     _apply_ai_override(cfg, ctx.obj.get("ai_backend"))
     fb = load_facts(ctx.obj["facts_path"])
     n = 0
     with connect() as conn:
+        min_score = float(cfg.targets.minimum_match_score or 0)
         for job in list_jobs(conn, limit=10000):
-            loc = classify_location(job, cfg)
-            visa = classify_visa(job, cfg, fb)
+            disq = disqualify(job, cfg, fb)
+            visa = classify_visa_verdict(job, cfg, fb).status
+            if disq:
+                replace_disqualifiers(conn, job.id, disq)
+                update_job_filter_results(
+                    conn, job.id,
+                    visa_status=visa, match_score=0.0,
+                    score_explanation="disqualified: " + ", ".join(d.kind for d in disq),
+                    decision_status="rejected_by_disqualifier",
+                )
+                n += 1
+                continue
+            replace_disqualifiers(conn, job.id, [])
             score, why = score_job(job, cfg, fb)
-            decision = "rejected_by_filter" if (loc == "reject" or visa == "reject") else (
-                "needs_review" if (loc == "review" or visa == "review") else "matched"
-            )
+            if score < min_score:
+                decision = "rejected_by_filter"
+                why = (why or "") + f"; below minimum_match_score ({min_score})"
+            elif visa == "review":
+                decision = "needs_review"
+            else:
+                decision = "matched"
             update_job_filter_results(
                 conn, job.id,
-                location_status=loc, visa_status=visa,
+                visa_status=visa,
                 match_score=score, score_explanation=why,
                 decision_status=decision,
             )

@@ -26,12 +26,12 @@ from pathlib import Path
 from .collectors import ashby, greenhouse, lever, workday
 from .config import load_config, load_facts
 from .db import (
-    connect, init_db, list_jobs, log_audit, update_job_filter_results,
-    upsert_job,
+    connect, init_db, list_jobs, log_audit, replace_disqualifiers,
+    update_job_filter_results, upsert_job,
 )
-from .filtering.location import classify_location
+from .filtering.disqualifiers import disqualify
 from .filtering.ranking import score_job
-from .filtering.visa import classify_visa
+from .filtering.visa import classify_visa_verdict
 from .models import Job
 
 
@@ -44,17 +44,19 @@ class RunSummary:
     matched: int = 0
     needs_review: int = 0
     rejected: int = 0
+    disqualified: int = 0
     errors: list[str] = field(default_factory=list)
 
     def __str__(self) -> str:
         return (
             f"run {self.started_at} -> {self.finished_at}\n"
-            f"  collected: {self.new_jobs}\n"
-            f"  rescored:  {self.rescored}\n"
-            f"  matched:   {self.matched}\n"
-            f"  review:    {self.needs_review}\n"
-            f"  rejected:  {self.rejected}\n"
-            + (f"  errors:    {self.errors}\n" if self.errors else "")
+            f"  collected:    {self.new_jobs}\n"
+            f"  rescored:     {self.rescored}\n"
+            f"  matched:      {self.matched}\n"
+            f"  review:       {self.needs_review}\n"
+            f"  rejected:     {self.rejected}\n"
+            f"  disqualified: {self.disqualified}\n"
+            + (f"  errors:       {self.errors}\n" if self.errors else "")
         )
 
 
@@ -124,22 +126,40 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
         # Re-score everything (new + previously stored).
         min_score = float(cfg.targets.minimum_match_score or 0)
         for job in list_jobs(conn, limit=10000):
-            loc = classify_location(job, cfg)
-            visa = classify_visa(job, cfg, fb)
+            # 1. Hard gates first — disqualifier engine short-circuits.
+            disq = disqualify(job, cfg, fb)
+            visa = classify_visa_verdict(job, cfg, fb).status
+            if disq:
+                if not dry_run:
+                    replace_disqualifiers(conn, job.id, disq)
+                    update_job_filter_results(
+                        conn, job.id,
+                        visa_status=visa,
+                        match_score=0.0,
+                        score_explanation="disqualified: " + ", ".join(d.kind for d in disq),
+                        decision_status="rejected_by_disqualifier",
+                    )
+                summary.rescored += 1
+                summary.disqualified += 1
+                continue
+
+            # 2. No disqualifiers — wipe any stale rows and continue to scoring.
+            if not dry_run:
+                replace_disqualifiers(conn, job.id, [])
+
+            # 3. Heuristic scorer (engine="heuristic" path; embedding lands in #006).
             score, why = score_job(job, cfg, fb)
-            if loc == "reject" or visa == "reject":
-                decision = "rejected_by_filter"
-            elif score < min_score:
+            if score < min_score:
                 decision = "rejected_by_filter"
                 why = (why or "") + f"; below minimum_match_score ({min_score})"
-            elif loc == "review" or visa == "review":
+            elif visa == "review":
                 decision = "needs_review"
             else:
                 decision = "matched"
             if not dry_run:
                 update_job_filter_results(
                     conn, job.id,
-                    location_status=loc, visa_status=visa,
+                    visa_status=visa,
                     match_score=score, score_explanation=why,
                     decision_status=decision,
                 )

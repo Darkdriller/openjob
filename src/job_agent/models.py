@@ -19,9 +19,28 @@ DecisionStatus = Literal[
     "autofill_started",
     "submitted",
     "rejected_by_filter",
+    "rejected_by_disqualifier",
     "skipped_by_user",
     "failed",
 ]
+DisqualifierKind = Literal[
+    "visa",
+    "language",
+    "location_hard",
+    "excluded_keyword",
+    "experience_min",
+    "credential_required",
+    "other",
+]
+
+
+@dataclass
+class Disqualifier:
+    """A typed reason a job is hard-vetoed before scoring."""
+
+    kind: DisqualifierKind
+    detail: str
+    source: str
 
 
 @dataclass
@@ -48,6 +67,7 @@ class Job:
     decision_status: DecisionStatus = "new"
     dedupe_key: str = ""
     id: int | None = None
+    disqualifiers: list[Disqualifier] = field(default_factory=list)
 
 
 @dataclass

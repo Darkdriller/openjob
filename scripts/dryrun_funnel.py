@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from job_agent.collectors import ashby, greenhouse, lever, workday
 from job_agent.config import load_config, load_facts
-from job_agent.filtering.location import classify_location
+from job_agent.filtering.disqualifiers import disqualify
 from job_agent.filtering.ranking import score_job
 from job_agent.filtering.visa import classify_visa
 from job_agent.models import Job
@@ -34,10 +34,8 @@ class SourceStats:
     elapsed_s: float = 0.0
     error: str = ""
     # Independent filter outcomes (each computed alone, not in combination):
-    loc_pass: int = 0
-    loc_review: int = 0
-    loc_reject: int = 0
-    loc_unknown: int = 0
+    disq_any: int = 0                  # at least one Disqualifier returned
+    disq_clean: int = 0                # zero disqualifiers
     visa_pass: int = 0
     visa_review: int = 0
     visa_reject: int = 0
@@ -48,6 +46,7 @@ class SourceStats:
     final_matched: int = 0
     final_review: int = 0
     final_rejected: int = 0
+    final_disqualified: int = 0
     score_hist: Counter = field(default_factory=Counter)
 
 
@@ -63,12 +62,15 @@ def collect_source(label: str, fn, *args) -> tuple[list[Job], str, float]:
 def evaluate(jobs: list[Job], cfg, fb, min_score: float) -> SourceStats:
     s = SourceStats(label="", fetched=len(jobs))
     for job in jobs:
-        loc = classify_location(job, cfg)
+        disq = disqualify(job, cfg, fb)
         visa = classify_visa(job, cfg, fb)
         score, _ = score_job(job, cfg, fb)
 
         s.score_hist[round(score / 10) * 10] += 1
-        getattr_inc(s, f"loc_{loc}")
+        if disq:
+            s.disq_any += 1
+        else:
+            s.disq_clean += 1
         getattr_inc(s, f"visa_{visa}")
         if score >= min_score:
             s.score_pass += 1
@@ -76,11 +78,11 @@ def evaluate(jobs: list[Job], cfg, fb, min_score: float) -> SourceStats:
             s.score_fail += 1
 
         # Mirror runner.run_once's combined decision logic exactly.
-        if loc == "reject" or visa == "reject":
-            s.final_rejected += 1
+        if disq:
+            s.final_disqualified += 1
         elif score < min_score:
             s.final_rejected += 1
-        elif loc == "review" or visa == "review":
+        elif visa == "review":
             s.final_review += 1
         else:
             s.final_matched += 1
@@ -100,9 +102,8 @@ def print_source_block(s: SourceStats, min_score: float) -> None:
     if not s.fetched:
         return
     n = s.fetched
-    print(f"  location  : pass={s.loc_pass:>5} review={s.loc_review:>5} "
-          f"reject={s.loc_reject:>5} unknown={s.loc_unknown:>5}   "
-          f"(drops {s.loc_reject}, {pct(s.loc_reject, n)})")
+    print(f"  disq      : any={s.disq_any:>5} clean={s.disq_clean:>5}                       "
+          f"(drops {s.disq_any}, {pct(s.disq_any, n)})")
     print(f"  visa      : pass={s.visa_pass:>5} review={s.visa_review:>5} "
           f"reject={s.visa_reject:>5} unknown={s.visa_unknown:>5}   "
           f"(drops {s.visa_reject}, {pct(s.visa_reject, n)})")
@@ -113,6 +114,7 @@ def print_source_block(s: SourceStats, min_score: float) -> None:
     print(f"  matched      : {s.final_matched:>5}  ({pct(s.final_matched, n)})")
     print(f"  needs_review : {s.final_review:>5}  ({pct(s.final_review, n)})")
     print(f"  rejected     : {s.final_rejected:>5}  ({pct(s.final_rejected, n)})")
+    print(f"  disqualified : {s.final_disqualified:>5}  ({pct(s.final_disqualified, n)})")
 
 
 def pct(num: int, denom: int) -> str:
@@ -168,20 +170,22 @@ def main() -> int:
         agg = per_collector.setdefault(coll, SourceStats(label=coll))
         agg.fetched += s.fetched
         agg.elapsed_s += s.elapsed_s
-        for f in ("loc_pass", "loc_review", "loc_reject", "loc_unknown",
+        for f in ("disq_any", "disq_clean",
                   "visa_pass", "visa_review", "visa_reject", "visa_unknown",
                   "score_pass", "score_fail",
-                  "final_matched", "final_review", "final_rejected"):
+                  "final_matched", "final_review", "final_rejected",
+                  "final_disqualified"):
             setattr(agg, f, getattr(agg, f) + getattr(s, f))
         agg.score_hist.update(s.score_hist)
 
         # Roll up grand total.
         grand.fetched += s.fetched
         grand.elapsed_s = time.monotonic() - t_start
-        for f in ("loc_pass", "loc_review", "loc_reject", "loc_unknown",
+        for f in ("disq_any", "disq_clean",
                   "visa_pass", "visa_review", "visa_reject", "visa_unknown",
                   "score_pass", "score_fail",
-                  "final_matched", "final_review", "final_rejected"):
+                  "final_matched", "final_review", "final_rejected",
+                  "final_disqualified"):
             setattr(grand, f, getattr(grand, f) + getattr(s, f))
         grand.score_hist.update(s.score_hist)
 

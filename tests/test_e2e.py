@@ -31,7 +31,7 @@ from job_agent.db import (
 )
 from job_agent.exporters.csv_tracker import upsert_csv_row
 from job_agent.exporters.drive import export_application
-from job_agent.filtering.location import classify_location
+from job_agent.filtering.disqualifiers import disqualify
 from job_agent.filtering.ranking import score_job
 from job_agent.filtering.visa import classify_visa
 from job_agent.models import Job
@@ -95,14 +95,14 @@ def test_full_pipeline(tmp_path, monkeypatch):
     with connect() as conn:
         j.id = upsert_job(conn, j)
         # Run filters
-        loc = classify_location(j, cfg)
+        disq = disqualify(j, cfg, fb)
         visa = classify_visa(j, cfg, fb)
         score, why = score_job(j, cfg, fb)
-        assert loc == "pass"
+        assert disq == []
         assert visa == "pass"
         assert score >= 50
         update_job_filter_results(
-            conn, j.id, location_status=loc, visa_status=visa,
+            conn, j.id, visa_status=visa,
             match_score=score, score_explanation=why, decision_status="matched",
         )
         # Re-fetch with new fields populated.

@@ -1,91 +1,24 @@
-"""Location and remote-policy filtering.
+"""Country detection helpers — sole survivor of the old location module.
 
-Inputs:
-  - A `Job` with a `location_text`, `remote_policy`, and (optionally) parsed
-    `country` / `city`.
-  - The user's `Config` with `user.city`, `user.country`, `user.onsite_radius_km`,
-    `user.eu_remote_allowed`.
+The previous `classify_location` did haversine distance + a hand-curated
+city-coords table. It returned `unknown` for 100% of Workday postings, missed
+every city not in the dict, and flagged "Munich - Berlin - London" as `reject`
+for an Erlangen user because only Munich parsed and it was 170 km away. We
+removed it. The disqualifier engine's `country_gate` and the rubric LLM share
+the work that radius math used to do.
 
-Output:
-  - One of: "pass" | "review" | "reject" | "unknown".
-
-Decision table:
-
-  remote_policy = "remote":
-    - if explicitly worldwide/anywhere -> pass
-    - if EU-only and user country is in EU and eu_remote_allowed -> pass
-    - if user's country is mentioned -> pass
-    - if a *different* country is mentioned -> review (often gets relaxed)
-    - else -> review
-
-  remote_policy in ("hybrid", "onsite"):
-    - if location is in user's city or within `onsite_radius_km` km -> pass
-    - if location is in user's country but far away -> reject
-    - if location is in another country -> reject
-    - if unparseable -> review
-
-  remote_policy = "unknown":
-    - run both branches and take the more permissive (e.g. if location says
-      "Munich" and user is in Munich -> pass)
+The only thing kept here is country-name → ISO-2 detection, used by
+`country_gate` to decide whether a JD's location_text contains the user's
+country (or any EU country, when the user opted in to EU-remote).
 """
 
 from __future__ import annotations
 
-import math
 import re
-from dataclasses import dataclass
 
-from ..config import Config
-from ..models import Job
-
-
-# A small, manually curated city -> (lat, lon) table covering the user's
-# current city and the most common EU tech hubs the agent will encounter.
-# Distances are approximate; we use these only to decide pass/reject for
-# onsite/hybrid roles. Coordinates rounded to 0.1 deg.
-_CITY_COORDS: dict[str, tuple[float, float]] = {
-    # Germany
-    "erlangen": (49.6, 11.0),
-    "nuremberg": (49.5, 11.1),
-    "nürnberg": (49.5, 11.1),
-    "fürth": (49.5, 11.0),
-    "munich": (48.1, 11.6),
-    "münchen": (48.1, 11.6),
-    "berlin": (52.5, 13.4),
-    "hamburg": (53.6, 10.0),
-    "frankfurt": (50.1, 8.7),
-    "stuttgart": (48.8, 9.2),
-    "cologne": (50.9, 7.0),
-    "köln": (50.9, 7.0),
-    "leipzig": (51.3, 12.4),
-    "dresden": (51.0, 13.7),
-    # Other EU tech hubs
-    "amsterdam": (52.4, 4.9),
-    "rotterdam": (51.9, 4.5),
-    "paris": (48.9, 2.3),
-    "lyon": (45.8, 4.8),
-    "barcelona": (41.4, 2.2),
-    "madrid": (40.4, -3.7),
-    "lisbon": (38.7, -9.1),
-    "porto": (41.1, -8.6),
-    "stockholm": (59.3, 18.1),
-    "copenhagen": (55.7, 12.6),
-    "dublin": (53.3, -6.3),
-    "warsaw": (52.2, 21.0),
-    "kraków": (50.1, 19.9),
-    "krakow": (50.1, 19.9),
-    "vienna": (48.2, 16.4),
-    "wien": (48.2, 16.4),
-    "zurich": (47.4, 8.5),
-    "zürich": (47.4, 8.5),
-    "milan": (45.5, 9.2),
-    "rome": (41.9, 12.5),
-    "prague": (50.1, 14.4),
-    "praha": (50.1, 14.4),
-}
 
 # EU-27 + EEA we treat as "EU remote allowed" if the user opts in.
-_EU_COUNTRY_CODES = {
+EU_COUNTRY_CODES: set[str] = {
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
     "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
     "SI", "ES", "SE",
@@ -93,154 +26,150 @@ _EU_COUNTRY_CODES = {
     "IS", "LI", "NO",
 }
 
+
+# Country aliases (full names + common short forms) → ISO-2 codes. Lowercased
+# keys; matched against `text.lower()` so the order of evaluation doesn't
+# matter.
 _COUNTRY_ALIASES: dict[str, str] = {
+    # German-speaking
     "germany": "DE", "deutschland": "DE",
-    "france": "FR", "spain": "ES", "italy": "IT", "netherlands": "NL",
-    "portugal": "PT", "austria": "AT", "ireland": "IE", "poland": "PL",
+    "austria": "AT", "österreich": "AT",
+    "switzerland": "CH", "schweiz": "CH",
+    # France / BENELUX
+    "france": "FR",
+    "netherlands": "NL", "the netherlands": "NL", "holland": "NL",
+    "belgium": "BE", "luxembourg": "LU",
+    # Iberia
+    "spain": "ES", "españa": "ES", "espana": "ES",
+    "portugal": "PT",
+    # Italy / Greece / Mediterranean
+    "italy": "IT", "italia": "IT",
+    "greece": "GR", "cyprus": "CY", "malta": "MT",
+    # Nordics
     "sweden": "SE", "denmark": "DK", "finland": "FI", "norway": "NO",
-    "switzerland": "CH", "united kingdom": "UK", "uk": "UK", "england": "UK",
+    "iceland": "IS",
+    # Eastern EU
+    "poland": "PL", "czechia": "CZ", "czech republic": "CZ",
+    "slovakia": "SK", "hungary": "HU",
+    "romania": "RO", "bulgaria": "BG", "croatia": "HR",
+    "slovenia": "SI", "estonia": "EE", "latvia": "LV", "lithuania": "LT",
+    # Ireland
+    "ireland": "IE",
+    # UK / non-EU
+    "united kingdom": "UK", "uk": "UK", "england": "UK", "scotland": "UK",
+    "wales": "UK", "northern ireland": "UK", "great britain": "UK",
     "united states": "US", "usa": "US", "u.s.": "US", "u.s.a.": "US",
-    "india": "IN", "canada": "CA",
+    "america": "US",
+    "canada": "CA",
+    "india": "IN", "bangalore": "IN", "bengaluru": "IN", "hyderabad": "IN",
+    "mumbai": "IN", "delhi": "IN", "pune": "IN", "chennai": "IN",
+    "japan": "JP", "tokyo": "JP",
+    "singapore": "SG",
+    "australia": "AU", "sydney": "AU", "melbourne": "AU",
+    "brazil": "BR", "são paulo": "BR", "sao paulo": "BR",
+    "mexico": "MX",
+    "china": "CN", "shanghai": "CN", "beijing": "CN",
+    "south korea": "KR", "seoul": "KR",
+    "israel": "IL", "tel aviv": "IL",
+    "uae": "AE", "dubai": "AE", "abu dhabi": "AE",
+    "south africa": "ZA",
 }
 
-_REMOTE_PHRASES = (
-    "remote", "fully remote", "100% remote", "remote-first", "work from anywhere",
-    "anywhere in", "anywhere within",
-)
-_HYBRID_PHRASES = ("hybrid",)
-_ONSITE_PHRASES = ("on-site", "onsite", "in-office", "in office")
+# A small set of well-known cities → country, for cases where the JD just
+# names a city. We do not try to exhaustively cover the world — this is a
+# best-effort hint for the country_gate, with the rubric LLM as a backstop.
+_CITY_COUNTRY: dict[str, str] = {
+    # Germany
+    "erlangen": "DE", "nuremberg": "DE", "nürnberg": "DE",
+    "fürth": "DE", "munich": "DE", "münchen": "DE",
+    "berlin": "DE", "hamburg": "DE", "frankfurt": "DE",
+    "stuttgart": "DE", "cologne": "DE", "köln": "DE",
+    "leipzig": "DE", "dresden": "DE", "düsseldorf": "DE",
+    "karlsruhe": "DE", "heidelberg": "DE", "freiburg": "DE",
+    "bonn": "DE", "essen": "DE", "dortmund": "DE",
+    "oberkochen": "DE",
+    # France
+    "paris": "FR", "lyon": "FR", "toulouse": "FR", "marseille": "FR",
+    "lille": "FR", "nice": "FR", "nantes": "FR", "bordeaux": "FR",
+    # NL / BE / LU
+    "amsterdam": "NL", "rotterdam": "NL", "eindhoven": "NL", "utrecht": "NL",
+    "brussels": "BE", "antwerp": "BE", "ghent": "BE",
+    # Iberia
+    "madrid": "ES", "barcelona": "ES", "valencia": "ES",
+    "bilbao": "ES", "sevilla": "ES", "seville": "ES",
+    "lisbon": "PT", "lisboa": "PT", "porto": "PT",
+    # Italy
+    "milan": "IT", "milano": "IT", "rome": "IT", "roma": "IT",
+    "turin": "IT", "torino": "IT", "bologna": "IT", "florence": "IT",
+    # Nordics
+    "stockholm": "SE", "gothenburg": "SE", "malmö": "SE", "malmo": "SE",
+    "copenhagen": "DK", "aarhus": "DK",
+    "oslo": "NO", "bergen": "NO",
+    "helsinki": "FI", "tampere": "FI", "espoo": "FI",
+    "reykjavik": "IS",
+    # Eastern EU
+    "warsaw": "PL", "krakow": "PL", "kraków": "PL", "gdansk": "PL",
+    "prague": "CZ", "praha": "CZ", "brno": "CZ",
+    "vienna": "AT", "wien": "AT", "graz": "AT", "linz": "AT",
+    "budapest": "HU", "bucharest": "RO", "sofia": "BG",
+    "tallinn": "EE", "riga": "LV", "vilnius": "LT",
+    "ljubljana": "SI", "zagreb": "HR", "dublin": "IE",
+    "athens": "GR",
+    # Switzerland (non-EU but EEA-adjacent — kept separate)
+    "zurich": "CH", "zürich": "CH", "geneva": "CH", "geneve": "CH",
+    "basel": "CH", "bern": "CH", "lausanne": "CH",
+    # UK
+    "london": "UK", "manchester": "UK", "edinburgh": "UK",
+    "cambridge": "UK", "oxford": "UK", "bristol": "UK",
+    # Non-EU notable hubs
+    "new york": "US", "san francisco": "US", "seattle": "US",
+    "boston": "US", "chicago": "US", "austin": "US", "los angeles": "US",
+    "toronto": "CA", "vancouver": "CA", "montreal": "CA",
+    "tel aviv": "IL", "jerusalem": "IL",
+    "dubai": "AE",
+}
 
 
-@dataclass
-class LocationVerdict:
-    status: str       # 'pass' | 'review' | 'reject' | 'unknown'
-    reason: str
-    distance_km: float | None = None
-    parsed_country: str | None = None
+_ISO_TOKEN_RE = re.compile(r"\b([A-Z]{2})\b")
+_KNOWN_ISO_CODES: set[str] = set(EU_COUNTRY_CODES) | {
+    "US", "UK", "GB", "CA", "IN", "JP", "SG", "AU", "BR", "MX",
+    "CN", "KR", "IL", "AE", "ZA", "CH",
+}
 
 
-def _haversine(a: tuple[float, float], b: tuple[float, float]) -> float:
-    R = 6371.0
-    lat1, lon1 = math.radians(a[0]), math.radians(a[1])
-    lat2, lon2 = math.radians(b[0]), math.radians(b[1])
-    dlat, dlon = lat2 - lat1, lon2 - lon1
-    h = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
-    return 2 * R * math.asin(math.sqrt(h))
+def detect_all_country_isos(text: str | None) -> set[str]:
+    """All ISO-2 country codes detectable in `text`.
 
-
-def _coords_for_city(name: str) -> tuple[float, float] | None:
-    return _CITY_COORDS.get(name.strip().lower())
-
-
-def _detect_country_iso(text: str) -> str | None:
-    if not text:
-        return None
-    t = text.lower()
-    # First try ISO-2 codes wrapped by word boundaries.
-    m = re.search(r"\b([A-Z]{2})\b", text)
-    if m and m.group(1) in {*_EU_COUNTRY_CODES, "US", "UK", "CA", "IN"}:
-        return m.group(1)
-    for alias, iso in _COUNTRY_ALIASES.items():
-        if alias in t:
-            return iso
-    return None
-
-
-def _is_remote_phrase(text: str) -> bool:
-    t = text.lower()
-    return any(p in t for p in _REMOTE_PHRASES)
-
-
-def _classify_remote_text(jd_text: str, location_text: str, user_country: str,
-                          eu_remote_allowed: bool) -> LocationVerdict:
-    """Decide pass/review/reject for a remote role.
-
-    Worldwide/anywhere/global signals are only honoured if they appear in the
-    location_text — NOT the description. Otherwise a JD that says "we're a
-    global company headquartered in Bangalore" would falsely pass for a user
-    in Germany.
+    Tries (in order): explicit ISO-2 tokens (with word boundaries), full
+    country-name aliases, and well-known city names. Returns the union.
     """
-    loc_low = (location_text or "").lower()
-    jd_low = (jd_text or "").lower()
-    parsed_loc = _detect_country_iso(location_text)
-    parsed_jd = _detect_country_iso(jd_text)
-
-    # Worldwide signals — STRICT to location_text only.
-    if any(w in loc_low for w in ("anywhere", "worldwide", "global", "any country")):
-        return LocationVerdict("pass", "remote and worldwide/anywhere", None, parsed_loc)
-
-    # User's country in location_text or as parsed country.
-    if user_country and user_country.upper() in loc_low.upper().split():
-        return LocationVerdict("pass", f"remote and includes user country {user_country}", None, parsed_loc)
-    if parsed_loc == user_country.upper():
-        return LocationVerdict("pass", f"remote in user's country ({user_country})", None, parsed_loc)
-
-    # EU-remote allowed → pass if location explicitly mentions EU/Europe/EMEA
-    # OR location_text parses to an EU country.
-    if eu_remote_allowed and parsed_loc in _EU_COUNTRY_CODES:
-        return LocationVerdict("pass", f"remote in EU ({parsed_loc}); user allows EU-remote", None, parsed_loc)
-    if eu_remote_allowed and any(w in loc_low for w in ("eu ", "eu only", "europe", "emea")):
-        return LocationVerdict("pass", "remote within EU/EMEA; user allows EU-remote", None, parsed_loc)
-
-    # If the LOCATION clearly names a non-EU non-user country, reject.
-    if parsed_loc and parsed_loc not in _EU_COUNTRY_CODES and parsed_loc != user_country.upper():
-        return LocationVerdict("reject", f"remote in {parsed_loc}, outside user country and EU", None, parsed_loc)
-
-    # Last resort — fall back to JD parse but only as 'review'.
-    if parsed_jd and parsed_jd != user_country.upper() and parsed_jd not in _EU_COUNTRY_CODES:
-        return LocationVerdict("review", f"location unclear; JD hints at {parsed_jd}", None, parsed_jd)
-    return LocationVerdict("review", "remote scope unclear", None, parsed_loc or parsed_jd)
+    if not text:
+        return set()
+    found: set[str] = set()
+    t = text.lower()
+    # 1. ISO-2 tokens — only accept ones we recognise, otherwise random
+    # uppercase abbreviations would fire (e.g. "UX" or "AI" tokens).
+    for m in _ISO_TOKEN_RE.finditer(text):
+        iso = m.group(1)
+        if iso in _KNOWN_ISO_CODES:
+            found.add("UK" if iso == "GB" else iso)
+    # 2. Country aliases.
+    for alias, iso in _COUNTRY_ALIASES.items():
+        # Word-boundary check around the alias so that "germany" matches but
+        # not "germanys" or substrings inside other words.
+        if re.search(rf"\b{re.escape(alias)}\b", t):
+            found.add(iso)
+    # 3. Known cities.
+    for city, iso in _CITY_COUNTRY.items():
+        if re.search(rf"\b{re.escape(city)}\b", t):
+            found.add(iso)
+    return found
 
 
-def classify_location(job: Job, cfg: Config) -> str:
-    """Public entry point. Returns the location_status string."""
-    return classify_location_verdict(job, cfg).status
-
-
-def classify_location_verdict(job: Job, cfg: Config) -> LocationVerdict:
-    user_city = (cfg.user.city or "").strip()
-    user_country = (cfg.user.country or "").strip().upper()
-    radius = cfg.user.onsite_radius_km or 25
-    eu_remote = bool(cfg.user.eu_remote_allowed)
-    text = f"{job.location_text or ''}".lower()
-    desc = job.description_text or ""
-
-    # First, normalize remote_policy from text if it was 'unknown'.
-    remote_policy = (job.remote_policy or "unknown").lower()
-    if remote_policy == "unknown":
-        if any(p in text for p in _REMOTE_PHRASES) or _is_remote_phrase(desc):
-            if any(p in text for p in _HYBRID_PHRASES):
-                remote_policy = "hybrid"
-            else:
-                remote_policy = "remote"
-        elif any(p in text for p in _HYBRID_PHRASES):
-            remote_policy = "hybrid"
-        elif any(p in text for p in _ONSITE_PHRASES):
-            remote_policy = "onsite"
-
-    if remote_policy == "remote":
-        return _classify_remote_text(desc, job.location_text, user_country, eu_remote)
-
-    if remote_policy in ("onsite", "hybrid"):
-        if not user_city:
-            return LocationVerdict("review", "user has no city configured", None, None)
-        # Try to find a known city in the location_text.
-        loc_lower = job.location_text.lower()
-        for city in _CITY_COORDS:
-            if city in loc_lower:
-                user_coords = _coords_for_city(user_city)
-                job_coords = _coords_for_city(city)
-                if user_coords and job_coords:
-                    d = _haversine(user_coords, job_coords)
-                    if d <= radius:
-                        return LocationVerdict("pass", f"{remote_policy} in {city.title()} (~{d:.0f} km)", d, _detect_country_iso(loc_lower))
-                    return LocationVerdict("reject", f"{remote_policy} in {city.title()} (~{d:.0f} km > {radius} km)", d, _detect_country_iso(loc_lower))
-        # Country detection fallback: same country = review (unknown distance), else reject.
-        c = _detect_country_iso(job.location_text)
-        if c and c == user_country:
-            return LocationVerdict("review", f"{remote_policy} elsewhere in {c}; need manual check", None, c)
-        if c and c != user_country:
-            return LocationVerdict("reject", f"{remote_policy} in different country ({c})", None, c)
-        return LocationVerdict("review", f"{remote_policy} location unparseable: {job.location_text!r}", None, None)
-
-    return LocationVerdict("unknown", f"remote_policy unknown after parse; text={job.location_text!r}", None, None)
+def detect_primary_country_iso(text: str | None) -> str | None:
+    """First-detected ISO-2 code, or None. Convenience for legacy callers."""
+    found = detect_all_country_isos(text)
+    return next(iter(found)) if len(found) == 1 else (
+        # If multiple, prefer alphabetic determinism for stability.
+        sorted(found)[0] if found else None
+    )

@@ -1,4 +1,9 @@
-"""M4 + M5 + M6: location, visa, ranking tests."""
+"""M5 + M6: visa, ranking tests.
+
+Location tests moved to `tests/filtering/test_disqualifiers.py` after the
+old radius-based `classify_location` was retired in favour of the
+`country_gate` + rubric-LLM split (handoff #005).
+"""
 
 from __future__ import annotations
 
@@ -7,7 +12,6 @@ from pathlib import Path
 import pytest
 
 from job_agent.config import load_config, load_facts
-from job_agent.filtering.location import classify_location_verdict
 from job_agent.filtering.ranking import score_job
 from job_agent.filtering.visa import classify_visa_verdict
 from job_agent.models import Job
@@ -30,48 +34,6 @@ def _job(**kw) -> Job:
     base = dict(source="t", source_job_id="x", title="", company="", dedupe_key="t::x")
     base.update(kw)
     return Job(**base)
-
-
-# ---------- location ---------- #
-
-def test_location_onsite_within_radius_passes(cfg):
-    j = _job(title="Working Student", location_text="Erlangen, Germany", remote_policy="onsite")
-    v = classify_location_verdict(j, cfg)
-    assert v.status == "pass", v.reason
-
-
-def test_location_onsite_close_city_passes(cfg):
-    # Nuremberg is ~20 km from Erlangen, well within 25 km radius.
-    j = _job(title="DE Intern", location_text="Nuremberg, Germany", remote_policy="onsite")
-    v = classify_location_verdict(j, cfg)
-    assert v.status == "pass", f"reason={v.reason} dist={v.distance_km}"
-
-
-def test_location_onsite_munich_rejected(cfg):
-    # Munich is far away from Erlangen.
-    j = _job(title="x", location_text="Munich, Germany", remote_policy="onsite")
-    v = classify_location_verdict(j, cfg)
-    assert v.status == "reject"
-
-
-def test_location_remote_in_country_passes(cfg):
-    j = _job(title="x", location_text="Remote, Germany", remote_policy="remote", description_text="remote across DE")
-    v = classify_location_verdict(j, cfg)
-    assert v.status == "pass"
-
-
-def test_location_remote_eu_passes_when_eu_allowed(cfg):
-    j = _job(title="x", location_text="Remote — EU only", remote_policy="remote",
-             description_text="remote anywhere in the EU")
-    v = classify_location_verdict(j, cfg)
-    assert v.status == "pass", v.reason
-
-
-def test_location_remote_us_reviews(cfg):
-    j = _job(title="x", location_text="Remote — US", remote_policy="remote",
-             description_text="must be in the United States")
-    v = classify_location_verdict(j, cfg)
-    assert v.status in ("review", "reject")
 
 
 # ---------- visa ---------- #

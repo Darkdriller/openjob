@@ -7,13 +7,15 @@ user's Drive folder.
 
 from __future__ import annotations
 
+import json
+import pickle
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
-from .models import Application, Job
+from .models import Application, Disqualifier, Job
 
 
 SCHEMA = """
@@ -89,6 +91,60 @@ CREATE TABLE IF NOT EXISTS audit_log (
     action TEXT NOT NULL,
     detail TEXT
 );
+
+-- Per-job disqualifier reasons (handoff #005). Wipe-and-replace per rescore.
+CREATE TABLE IF NOT EXISTS job_disqualifiers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_disq_job ON job_disqualifiers (job_id);
+
+-- Embedding pipeline (handoff #006) — sidecar tables. The vec0 virtual
+-- tables are created lazily on first use, since they depend on the
+-- sqlite-vec extension being loadable on the active connection.
+CREATE TABLE IF NOT EXISTS fact_embeddings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    facts_sha TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    text TEXT NOT NULL,
+    embedding BLOB NOT NULL,       -- pickled list[float], one per row
+    UNIQUE(facts_sha, fact_id, kind, text)
+);
+CREATE INDEX IF NOT EXISTS idx_fact_emb_sha ON fact_embeddings (facts_sha);
+
+CREATE TABLE IF NOT EXISTS jd_embeddings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedupe_key TEXT NOT NULL,
+    jd_text_sha TEXT NOT NULL,
+    chunk_idx INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    must_have INTEGER NOT NULL DEFAULT 0,
+    embedding BLOB NOT NULL,
+    UNIQUE(dedupe_key, jd_text_sha, chunk_idx)
+);
+CREATE INDEX IF NOT EXISTS idx_jd_emb_key ON jd_embeddings (dedupe_key, jd_text_sha);
+
+CREATE TABLE IF NOT EXISTS job_score_breakdown (
+    job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    facts_sha TEXT NOT NULL,
+    embedding_score REAL NOT NULL,
+    rubric_score REAL,
+    final_score REAL,
+    location_verdict TEXT,
+    location_reason TEXT,
+    matched_facts_json TEXT NOT NULL,
+    gaps_json TEXT NOT NULL,
+    disqualifiers_json TEXT NOT NULL,
+    rubric_notes TEXT,
+    computed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_score_facts_sha ON job_score_breakdown (facts_sha);
 """
 
 
@@ -293,3 +349,203 @@ def log_audit(
         "INSERT INTO audit_log (ts, actor, job_id, action, detail) VALUES (?,?,?,?,?)",
         (datetime.utcnow().isoformat(timespec="seconds"), actor, job_id, action, detail),
     )
+
+
+# ---------- disqualifier helpers (handoff #005) ---------- #
+
+
+def replace_disqualifiers(
+    conn: sqlite3.Connection,
+    job_id: int,
+    items: list[Disqualifier],
+) -> None:
+    """Wipe and reinsert all disqualifiers for `job_id`."""
+    conn.execute("DELETE FROM job_disqualifiers WHERE job_id = ?", (job_id,))
+    if not items:
+        return
+    now = datetime.utcnow().isoformat(timespec="seconds")
+    conn.executemany(
+        "INSERT INTO job_disqualifiers (job_id, kind, detail, source, created_at) "
+        "VALUES (?,?,?,?,?)",
+        [(job_id, d.kind, d.detail, d.source, now) for d in items],
+    )
+
+
+def list_disqualifiers(conn: sqlite3.Connection, job_id: int) -> list[Disqualifier]:
+    rows = conn.execute(
+        "SELECT kind, detail, source FROM job_disqualifiers WHERE job_id = ? "
+        "ORDER BY id ASC",
+        (job_id,),
+    ).fetchall()
+    return [
+        Disqualifier(kind=r["kind"], detail=r["detail"], source=r["source"])
+        for r in rows
+    ]
+
+
+# ---------- embedding pipeline helpers (handoff #006) ---------- #
+
+
+def _vec_to_blob(vec: list[float]) -> bytes:
+    return pickle.dumps([float(x) for x in vec], protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _blob_to_vec(blob: bytes) -> list[float]:
+    return list(pickle.loads(blob))
+
+
+def lookup_fact_embeddings(
+    conn: sqlite3.Connection, facts_sha: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT fact_id, kind, weight, text, embedding FROM fact_embeddings "
+        "WHERE facts_sha = ? ORDER BY id ASC",
+        (facts_sha,),
+    ).fetchall()
+    return [
+        {
+            "fact_id": r["fact_id"], "kind": r["kind"], "weight": r["weight"],
+            "text": r["text"], "embedding": _blob_to_vec(r["embedding"]),
+        }
+        for r in rows
+    ]
+
+
+def upsert_fact_embeddings(
+    conn: sqlite3.Connection,
+    facts_sha: str,
+    units: list[dict[str, Any]],
+) -> None:
+    """Replace fact embeddings for `facts_sha` with the given units.
+
+    `units` is a list of {fact_id, kind, weight, text, embedding}.
+    """
+    conn.execute("DELETE FROM fact_embeddings WHERE facts_sha = ?", (facts_sha,))
+    if not units:
+        return
+    conn.executemany(
+        "INSERT OR REPLACE INTO fact_embeddings "
+        "(facts_sha, fact_id, kind, weight, text, embedding) VALUES (?,?,?,?,?,?)",
+        [
+            (
+                facts_sha, u["fact_id"], u["kind"], float(u["weight"]),
+                u["text"], _vec_to_blob(u["embedding"]),
+            )
+            for u in units
+        ],
+    )
+
+
+def lookup_jd_embeddings(
+    conn: sqlite3.Connection, dedupe_key: str, jd_text_sha: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT chunk_idx, text, must_have, embedding FROM jd_embeddings "
+        "WHERE dedupe_key = ? AND jd_text_sha = ? ORDER BY chunk_idx ASC",
+        (dedupe_key, jd_text_sha),
+    ).fetchall()
+    return [
+        {
+            "chunk_idx": r["chunk_idx"], "text": r["text"],
+            "must_have": bool(r["must_have"]),
+            "embedding": _blob_to_vec(r["embedding"]),
+        }
+        for r in rows
+    ]
+
+
+def upsert_jd_embeddings(
+    conn: sqlite3.Connection,
+    dedupe_key: str,
+    jd_text_sha: str,
+    chunks: list[dict[str, Any]],
+) -> None:
+    conn.execute(
+        "DELETE FROM jd_embeddings WHERE dedupe_key = ?", (dedupe_key,)
+    )
+    if not chunks:
+        return
+    conn.executemany(
+        "INSERT OR REPLACE INTO jd_embeddings "
+        "(dedupe_key, jd_text_sha, chunk_idx, text, must_have, embedding) "
+        "VALUES (?,?,?,?,?,?)",
+        [
+            (
+                dedupe_key, jd_text_sha, c["chunk_idx"], c["text"],
+                1 if c.get("must_have") else 0, _vec_to_blob(c["embedding"]),
+            )
+            for c in chunks
+        ],
+    )
+
+
+def upsert_score_breakdown(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int,
+    facts_sha: str,
+    embedding_score: float,
+    matched_facts: list[dict[str, Any]],
+    gaps: list[dict[str, Any]],
+    disqualifiers: list[dict[str, Any]],
+    rubric_score: float | None = None,
+    final_score: float | None = None,
+    location_verdict: str | None = None,
+    location_reason: str | None = None,
+    rubric_notes: str | None = None,
+) -> None:
+    now = datetime.utcnow().isoformat(timespec="seconds")
+    conn.execute(
+        """
+        INSERT INTO job_score_breakdown (
+            job_id, facts_sha, embedding_score, rubric_score, final_score,
+            location_verdict, location_reason,
+            matched_facts_json, gaps_json, disqualifiers_json,
+            rubric_notes, computed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(job_id) DO UPDATE SET
+            facts_sha=excluded.facts_sha,
+            embedding_score=excluded.embedding_score,
+            rubric_score=excluded.rubric_score,
+            final_score=excluded.final_score,
+            location_verdict=excluded.location_verdict,
+            location_reason=excluded.location_reason,
+            matched_facts_json=excluded.matched_facts_json,
+            gaps_json=excluded.gaps_json,
+            disqualifiers_json=excluded.disqualifiers_json,
+            rubric_notes=excluded.rubric_notes,
+            computed_at=excluded.computed_at
+        """,
+        (
+            job_id, facts_sha, float(embedding_score),
+            float(rubric_score) if rubric_score is not None else None,
+            float(final_score) if final_score is not None else None,
+            location_verdict, location_reason,
+            json.dumps(matched_facts), json.dumps(gaps), json.dumps(disqualifiers),
+            rubric_notes, now,
+        ),
+    )
+
+
+def get_score_breakdown(
+    conn: sqlite3.Connection, job_id: int
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM job_score_breakdown WHERE job_id = ?", (job_id,)
+    ).fetchone()
+    if not row:
+        return None
+    return {
+        "job_id": row["job_id"],
+        "facts_sha": row["facts_sha"],
+        "embedding_score": row["embedding_score"],
+        "rubric_score": row["rubric_score"],
+        "final_score": row["final_score"],
+        "location_verdict": row["location_verdict"],
+        "location_reason": row["location_reason"],
+        "matched_facts": json.loads(row["matched_facts_json"] or "[]"),
+        "gaps": json.loads(row["gaps_json"] or "[]"),
+        "disqualifiers": json.loads(row["disqualifiers_json"] or "[]"),
+        "rubric_notes": row["rubric_notes"] or "",
+        "computed_at": row["computed_at"],
+    }
