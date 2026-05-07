@@ -133,6 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_jd_emb_key ON jd_embeddings (dedupe_key, jd_text_
 CREATE TABLE IF NOT EXISTS job_score_breakdown (
     job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     facts_sha TEXT NOT NULL,
+    jd_text_sha TEXT,
     embedding_score REAL NOT NULL,
     rubric_score REAL,
     final_score REAL,
@@ -146,6 +147,20 @@ CREATE TABLE IF NOT EXISTS job_score_breakdown (
 );
 CREATE INDEX IF NOT EXISTS idx_job_score_facts_sha ON job_score_breakdown (facts_sha);
 """
+
+
+def _maybe_add_column(conn: sqlite3.Connection, table: str, col: str, decl: str) -> None:
+    """ALTER TABLE ADD COLUMN, swallowing the duplicate-column error.
+
+    SQLite's ADD COLUMN IF NOT EXISTS only landed in 3.35; we keep the
+    migration compatible with older bundled sqlites by catching the
+    OperationalError when the column already exists.
+    """
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+    except sqlite3.OperationalError as e:
+        if "duplicate column" not in str(e).lower():
+            raise
 
 
 def default_db_path() -> Path:
@@ -172,6 +187,8 @@ def connect(path: Path | None = None) -> Iterator[sqlite3.Connection]:
 def init_db(path: Path | None = None) -> None:
     with connect(path) as conn:
         conn.executescript(SCHEMA)
+        # Migrations for DBs created before a column existed.
+        _maybe_add_column(conn, "job_score_breakdown", "jd_text_sha", "TEXT")
 
 
 def _job_from_row(row: sqlite3.Row) -> Job:
@@ -488,6 +505,7 @@ def upsert_score_breakdown(
     matched_facts: list[dict[str, Any]],
     gaps: list[dict[str, Any]],
     disqualifiers: list[dict[str, Any]],
+    jd_text_sha: str | None = None,
     rubric_score: float | None = None,
     final_score: float | None = None,
     location_verdict: str | None = None,
@@ -498,13 +516,14 @@ def upsert_score_breakdown(
     conn.execute(
         """
         INSERT INTO job_score_breakdown (
-            job_id, facts_sha, embedding_score, rubric_score, final_score,
+            job_id, facts_sha, jd_text_sha, embedding_score, rubric_score, final_score,
             location_verdict, location_reason,
             matched_facts_json, gaps_json, disqualifiers_json,
             rubric_notes, computed_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(job_id) DO UPDATE SET
             facts_sha=excluded.facts_sha,
+            jd_text_sha=excluded.jd_text_sha,
             embedding_score=excluded.embedding_score,
             rubric_score=excluded.rubric_score,
             final_score=excluded.final_score,
@@ -517,7 +536,7 @@ def upsert_score_breakdown(
             computed_at=excluded.computed_at
         """,
         (
-            job_id, facts_sha, float(embedding_score),
+            job_id, facts_sha, jd_text_sha, float(embedding_score),
             float(rubric_score) if rubric_score is not None else None,
             float(final_score) if final_score is not None else None,
             location_verdict, location_reason,
@@ -535,9 +554,11 @@ def get_score_breakdown(
     ).fetchone()
     if not row:
         return None
+    keys = row.keys()
     return {
         "job_id": row["job_id"],
         "facts_sha": row["facts_sha"],
+        "jd_text_sha": row["jd_text_sha"] if "jd_text_sha" in keys else None,
         "embedding_score": row["embedding_score"],
         "rubric_score": row["rubric_score"],
         "final_score": row["final_score"],

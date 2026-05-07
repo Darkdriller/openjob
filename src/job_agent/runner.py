@@ -30,10 +30,24 @@ from .db import (
     replace_disqualifiers, update_job_filter_results, upsert_job,
     upsert_score_breakdown,
 )
+from .embeddings.chunker import jd_text_sha
+from .embeddings.corpus import fact_corpus_sha
 from .filtering.disqualifiers import disqualify, serialize_disqualifiers
 from .filtering.ranking import score_job
 from .filtering.visa import classify_visa_verdict
 from .models import Disqualifier, Job
+
+
+# Decision states the user (or a downstream stage) has committed to. The
+# runner must not clobber these on a rerun — re-scoring a `submitted` or
+# `skipped_by_user` job would silently undo the human's call.
+STICKY_DECISIONS: frozenset[str] = frozenset({
+    "skipped_by_user",
+    "submitted",
+    "exported",
+    "documents_generated",
+    "autofill_started",
+})
 
 
 @dataclass
@@ -137,10 +151,39 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
             summary.new_jobs += 1
         # Re-score everything (new + previously stored).
         min_score = float(cfg.targets.minimum_match_score or 0)
+        engine = (cfg.scoring.engine or "heuristic").lower()
+        current_facts_sha = fact_corpus_sha(facts_path) if engine == "embedding" else ""
         for job in list_jobs(conn, limit=10000):
+            # 0. Stuck states — never clobber a user-driven decision.
+            if job.decision_status in STICKY_DECISIONS:
+                continue
+
             # 1. Hard gates first — disqualifier engine short-circuits.
             disq = disqualify(job, cfg, fb)
             visa = classify_visa_verdict(job, cfg, fb).status
+
+            # If a previous rubric pass raised disqualifiers and the JD/facts
+            # haven't changed since, those verdicts are still valid — fold
+            # them into the current disqualifier list so the demotion sticks.
+            if engine == "embedding":
+                cached = get_score_breakdown(conn, job.id)
+                current_jd_sha = jd_text_sha(job.description_text, job.requirements_text)
+                if (
+                    cached
+                    and cached.get("facts_sha") == current_facts_sha
+                    and cached.get("jd_text_sha") == current_jd_sha
+                ):
+                    seen = {(d.kind, d.detail, d.source) for d in disq}
+                    for d in cached.get("disqualifiers") or []:
+                        key = (d.get("kind"), d.get("detail"), d.get("source"))
+                        if d.get("source") == "rubric_llm" and key not in seen:
+                            disq.append(
+                                Disqualifier(
+                                    kind=d["kind"], detail=d["detail"],
+                                    source=d["source"],
+                                )
+                            )
+
             if disq:
                 if not dry_run:
                     replace_disqualifiers(conn, job.id, disq)
@@ -187,16 +230,33 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
                 )
                 if breakdown.note:
                     why += f"; {breakdown.note}"
+                current_jd_sha = jd_text_sha(job.description_text, job.requirements_text)
                 if not dry_run:
                     matched_json, gaps_json = breakdown_to_json(breakdown)
+                    # Preserve existing rubric verdict (if any) on this row —
+                    # the rubric pass below decides whether to overwrite or
+                    # reuse it. Without this, the embedding stage would null
+                    # out a still-valid rubric_score on every cycle.
+                    cached = get_score_breakdown(conn, job.id)
+                    keep_rubric = (
+                        cached
+                        and cached.get("facts_sha") == breakdown.facts_sha
+                        and cached.get("jd_text_sha") == current_jd_sha
+                    )
                     upsert_score_breakdown(
                         conn,
                         job_id=job.id,
                         facts_sha=breakdown.facts_sha,
+                        jd_text_sha=current_jd_sha,
                         embedding_score=breakdown.score,
                         matched_facts=matched_json,
                         gaps=gaps_json,
                         disqualifiers=serialize_disqualifiers(disq),
+                        rubric_score=cached.get("rubric_score") if keep_rubric else None,
+                        final_score=cached.get("final_score") if keep_rubric else None,
+                        location_verdict=cached.get("location_verdict") if keep_rubric else None,
+                        location_reason=cached.get("location_reason") if keep_rubric else None,
+                        rubric_notes=cached.get("rubric_notes") if keep_rubric else None,
                     )
                 # Stash for the rubric pass.
                 if breakdown.chunks_considered > 0:
@@ -245,6 +305,74 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
     return summary
 
 
+def _apply_cached_rubric(
+    *,
+    conn,
+    job_id: int,
+    bd_row: dict,
+    min_score: float,
+    summary: "RunSummary",
+) -> None:
+    """Reapply a cached rubric verdict without calling the LLM again.
+
+    Used when the breakdown row's (facts_sha, jd_text_sha) match the
+    current facts.yaml + JD body. Restores the previous final_score,
+    location_verdict, and any rubric-raised disqualifiers so the job's
+    decision_status reflects the original verdict.
+    """
+    persisted_disq_rows = bd_row.get("disqualifiers") or []
+    rubric_disqs = [
+        Disqualifier(
+            kind=d["kind"], detail=d["detail"], source=d["source"],
+        )
+        for d in persisted_disq_rows
+        if d.get("source") == "rubric_llm"
+    ]
+    location_verdict = bd_row.get("location_verdict")
+    if rubric_disqs:
+        replace_disqualifiers(conn, job_id, rubric_disqs)
+        update_job_filter_results(
+            conn, job_id,
+            location_status=location_verdict,
+            match_score=0.0,
+            score_explanation=(
+                "disqualified: "
+                + ", ".join(d.kind for d in rubric_disqs)
+                + " (cached rubric)"
+            ),
+            decision_status="rejected_by_disqualifier",
+        )
+        summary.disqualified += 1
+        return
+
+    # The per-job loop already bumped matched/needs_review/rejected based on
+    # the embedding score. Don't double-count here — just rewrite the row so
+    # the cached final_score and location_verdict show up in the queue.
+    final = bd_row.get("final_score")
+    if final is None:
+        final = bd_row.get("embedding_score") or 0.0
+    score_pct = round(float(final) * 100, 1)
+    why = (
+        f"emb={float(bd_row.get('embedding_score') or 0.0):.2f} "
+        f"rub={float(bd_row.get('rubric_score') or 0.0):.2f} "
+        f"loc={location_verdict or 'unknown'} (cached rubric)"
+    )
+    if score_pct < min_score:
+        decision = "rejected_by_filter"
+        why += f"; below minimum_match_score ({min_score})"
+    elif location_verdict == "review":
+        decision = "needs_review"
+    else:
+        decision = "matched"
+    update_job_filter_results(
+        conn, job_id,
+        location_status=location_verdict,
+        match_score=score_pct,
+        score_explanation=why,
+        decision_status=decision,
+    )
+
+
 def _run_rubric_pass(
     *,
     conn,
@@ -269,8 +397,8 @@ def _run_rubric_pass(
     n = max(1, int(len(sorted_candidates) * fraction))
     top = sorted_candidates[:n]
 
-    backend = make_backend({"backend": cfg.ai.backend or "stub",
-                            "reset_after_calls": cfg.ai.reset_after_calls})
+    backend = None    # built lazily — skip the whole construction if every
+                      # job is a cache hit and we never need an LLM call.
 
     for job_id, _emb in top:
         job = get_job(conn, job_id)
@@ -279,6 +407,28 @@ def _run_rubric_pass(
         bd_row = get_score_breakdown(conn, job_id)
         if not bd_row:
             continue
+
+        # ---------- cache check ---------- #
+        # The embedding stage just ran for this job and persisted a row keyed
+        # on the current facts_sha. If that same row already has a rubric
+        # verdict for the same jd_text_sha, the JD body hasn't changed since
+        # we last rubric'd it — reuse the verdict and skip the LLM call.
+        current_jd_sha = jd_text_sha(job.description_text, job.requirements_text)
+        is_fresh_rubric = (
+            bd_row.get("rubric_score") is not None
+            and bd_row.get("jd_text_sha") == current_jd_sha
+        )
+        if is_fresh_rubric:
+            _apply_cached_rubric(
+                conn=conn, job_id=job_id, bd_row=bd_row,
+                min_score=min_score, summary=summary,
+            )
+            continue
+
+        if backend is None:
+            backend = make_backend({"backend": cfg.ai.backend or "stub",
+                                    "reset_after_calls": cfg.ai.reset_after_calls})
+
         # Reconstruct a ScoreBreakdown from the persisted row (only the fields
         # the rubric needs: score + matched + gaps).
         breakdown = ScoreBreakdown(
@@ -318,6 +468,7 @@ def _run_rubric_pass(
             conn,
             job_id=job_id,
             facts_sha=breakdown.facts_sha,
+            jd_text_sha=current_jd_sha,
             embedding_score=result.embedding_score,
             rubric_score=result.rubric_score if result.ok else None,
             final_score=result.final_score,
