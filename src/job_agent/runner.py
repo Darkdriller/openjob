@@ -26,13 +26,14 @@ from pathlib import Path
 from .collectors import ashby, greenhouse, lever, workday
 from .config import load_config, load_facts
 from .db import (
-    connect, init_db, list_jobs, log_audit, replace_disqualifiers,
-    update_job_filter_results, upsert_job, upsert_score_breakdown,
+    connect, get_score_breakdown, init_db, list_jobs, log_audit,
+    replace_disqualifiers, update_job_filter_results, upsert_job,
+    upsert_score_breakdown,
 )
 from .filtering.disqualifiers import disqualify, serialize_disqualifiers
 from .filtering.ranking import score_job
 from .filtering.visa import classify_visa_verdict
-from .models import Job
+from .models import Disqualifier, Job
 
 
 @dataclass
@@ -124,6 +125,10 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
     cap = cfg.schedule.max_jobs_per_run or len(new_jobs)
     new_jobs = new_jobs[:cap]
 
+    # Track jobs that survive disqualifiers and get an embedding score —
+    # the rubric stage (handoff #007) runs on the top X% of these.
+    embedding_candidates: list[tuple[int, float]] = []
+
     with connect() as conn:
         for job in new_jobs:
             if not dry_run:
@@ -193,6 +198,9 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
                         gaps=gaps_json,
                         disqualifiers=serialize_disqualifiers(disq),
                     )
+                # Stash for the rubric pass.
+                if breakdown.chunks_considered > 0:
+                    embedding_candidates.append((job.id, breakdown.score))
             else:
                 score, why = score_job(job, cfg, fb)
 
@@ -218,8 +226,166 @@ def run_once(*, config_path: Path, facts_path: Path, dry_run: bool = False) -> R
             elif decision == "rejected_by_filter":
                 summary.rejected += 1
 
+        # ---------- Rubric LLM pass (handoff #007) ---------- #
+        if (
+            embed_client is not None
+            and cfg.scoring.rubric_enabled
+            and embedding_candidates
+            and not dry_run
+        ):
+            _run_rubric_pass(
+                conn=conn,
+                cfg=cfg, fb=fb,
+                candidates=embedding_candidates,
+                min_score=min_score,
+                summary=summary,
+            )
+
     summary.finished_at = datetime.utcnow().isoformat(timespec="seconds")
     return summary
+
+
+def _run_rubric_pass(
+    *,
+    conn,
+    cfg,
+    fb,
+    candidates: list[tuple[int, float]],
+    min_score: float,
+    summary: "RunSummary",
+) -> None:
+    """Run the rubric LLM on the top X% of embedding-scored jobs."""
+    from .ai.backend import make_backend
+    from .db import get_job
+    from .filtering.embedding import (
+        Gap, MatchedFact, ScoreBreakdown,
+    )
+    from .filtering.rubric_llm import rubric_score
+
+    fraction = max(0.0, min(1.0, float(cfg.scoring.rubric_top_fraction or 0.0)))
+    if fraction <= 0:
+        return
+    sorted_candidates = sorted(candidates, key=lambda t: -t[1])
+    n = max(1, int(len(sorted_candidates) * fraction))
+    top = sorted_candidates[:n]
+
+    backend = make_backend({"backend": cfg.ai.backend or "stub",
+                            "reset_after_calls": cfg.ai.reset_after_calls})
+
+    for job_id, _emb in top:
+        job = get_job(conn, job_id)
+        if job is None:
+            continue
+        bd_row = get_score_breakdown(conn, job_id)
+        if not bd_row:
+            continue
+        # Reconstruct a ScoreBreakdown from the persisted row (only the fields
+        # the rubric needs: score + matched + gaps).
+        breakdown = ScoreBreakdown(
+            score=float(bd_row.get("embedding_score") or 0.0),
+            matched=[
+                MatchedFact(
+                    chunk_idx=m.get("chunk_idx", 0),
+                    chunk_text=m.get("requirement", ""),
+                    fact_id=m.get("fact_id", ""),
+                    kind=m.get("kind", ""),
+                    fact_text=m.get("fact_text", ""),
+                    similarity=m.get("similarity", 0.0),
+                )
+                for m in (bd_row.get("matched_facts") or [])
+            ],
+            gaps=[
+                Gap(
+                    chunk_idx=g.get("chunk_idx", 0),
+                    chunk_text=g.get("requirement", ""),
+                    best_similarity=g.get("best_similarity", 0.0),
+                    best_fact_id=g.get("best_fact_id", ""),
+                )
+                for g in (bd_row.get("gaps") or [])
+            ],
+            chunks_considered=len(bd_row.get("matched_facts") or [])
+                + len(bd_row.get("gaps") or []),
+            facts_sha=bd_row.get("facts_sha", ""),
+        )
+        try:
+            result = rubric_score(job, fb, breakdown, cfg, backend=backend)
+        except Exception as e:
+            summary.errors.append(f"rubric_score #{job_id}: {e}")
+            continue
+
+        # Persist updated breakdown.
+        upsert_score_breakdown(
+            conn,
+            job_id=job_id,
+            facts_sha=breakdown.facts_sha,
+            embedding_score=result.embedding_score,
+            rubric_score=result.rubric_score if result.ok else None,
+            final_score=result.final_score,
+            location_verdict=result.location_verdict if result.ok else None,
+            location_reason=result.location_reason or None,
+            matched_facts=result.matched_facts if result.ok else
+                [{"chunk_idx": m.chunk_idx, "requirement": m.chunk_text,
+                  "fact_id": m.fact_id, "kind": m.kind,
+                  "fact_text": m.fact_text, "similarity": m.similarity}
+                 for m in breakdown.matched],
+            gaps=result.gaps if result.ok else
+                [{"chunk_idx": g.chunk_idx, "requirement": g.chunk_text,
+                  "best_similarity": g.best_similarity,
+                  "best_fact_id": g.best_fact_id} for g in breakdown.gaps],
+            disqualifiers=[
+                {"kind": d.kind, "detail": d.detail, "source": d.source}
+                for d in result.disqualifiers
+            ],
+            rubric_notes=result.notes or None,
+        )
+
+        # Update jobs.match_score / score_explanation / decision.
+        final_score_pct = round(result.final_score * 100, 1)
+        why = (
+            f"emb={result.embedding_score:.2f} "
+            f"rub={result.rubric_score:.2f} "
+            f"loc={result.location_verdict} "
+            f"matched={len(result.matched_facts)} "
+            f"gaps={len(result.gaps)}"
+        )
+        if not result.ok:
+            why += f"; rubric_failed: {result.error[:80]}"
+        # Mirror the rubric's location verdict back into the legacy column.
+        loc_status = result.location_verdict if result.ok else None
+
+        # If the rubric raised any disqualifier, demote.
+        if result.disqualifiers:
+            replace_disqualifiers(conn, job_id, result.disqualifiers)
+            update_job_filter_results(
+                conn, job_id,
+                location_status=loc_status,
+                match_score=0.0,
+                score_explanation=(
+                    "disqualified: "
+                    + ", ".join(d.kind for d in result.disqualifiers)
+                ),
+                decision_status="rejected_by_disqualifier",
+            )
+            summary.disqualified += 1
+            # Adjust counters: this job was previously counted in matched/
+            # needs_review/rejected; we don't subtract there since the
+            # summary reflects the post-rubric view.
+            continue
+
+        if final_score_pct < min_score:
+            decision = "rejected_by_filter"
+            why += f"; below minimum_match_score ({min_score})"
+        elif result.location_verdict == "review":
+            decision = "needs_review"
+        else:
+            decision = "matched"
+        update_job_filter_results(
+            conn, job_id,
+            location_status=loc_status,
+            match_score=final_score_pct,
+            score_explanation=why,
+            decision_status=decision,
+        )
 
 
 _stop = False

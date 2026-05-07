@@ -184,3 +184,126 @@ def visa_review_prompt(*, jd: str, user_visa: dict) -> tuple[str, str, dict]:
         f"User visa: {user_visa}\n\n--- Job description excerpt ---\n{jd[:5000]}"
     )
     return system, user, VISA_SCHEMA
+
+
+# ---------- Rubric LLM (handoff #007) ---------- #
+
+
+RUBRIC_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["score", "location_verdict", "location_reason",
+                 "matched_facts", "gaps", "disqualifiers", "notes"],
+    "properties": {
+        "score": {"type": "number", "minimum": 0, "maximum": 1},
+        "location_verdict": {
+            "type": "string", "enum": ["pass", "review", "reject"],
+        },
+        "location_reason": {"type": "string"},
+        "matched_facts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["fact_id", "requirement", "rationale"],
+                "properties": {
+                    "fact_id": {"type": "string"},
+                    "requirement": {"type": "string"},
+                    "rationale": {"type": "string"},
+                },
+            },
+        },
+        "gaps": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["requirement", "must_have", "best_fact_id", "rationale"],
+                "properties": {
+                    "requirement": {"type": "string"},
+                    "must_have": {"type": "boolean"},
+                    "best_fact_id": {"type": "string"},
+                    "rationale": {"type": "string"},
+                },
+            },
+        },
+        "disqualifiers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["kind", "detail"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["visa", "language", "location_hard",
+                                 "experience_min", "credential_required", "other"],
+                    },
+                    "detail": {"type": "string"},
+                },
+            },
+        },
+        "notes": {"type": "string"},
+    },
+}
+
+
+def rubric_prompt(
+    *,
+    job_title: str,
+    company: str,
+    location_text: str,
+    jd: str,
+    breakdown_json: dict,
+    user_context: dict,
+    valid_fact_ids: list[str],
+) -> tuple[str, str, dict]:
+    """Build the rubric-LLM (sys, user, schema) triple.
+
+    `breakdown_json` is the embedding-stage breakdown — at minimum
+    {matched_facts: [...], gaps: [...], embedding_score: float}.
+    `user_context` holds city / country / eu_remote_allowed / onsite_radius_km
+    + the user's languages.
+    `valid_fact_ids` is the only list the model is allowed to cite.
+    """
+    import json as _json
+
+    system = _BASE_RULES + (
+        "\nTASK: Audit a job-fit assessment.\n"
+        "You receive (a) a job description, (b) the user's location/profile context, and\n"
+        "(c) an embedding breakdown that has already proposed matched_facts and gaps.\n"
+        "Confirm or correct the matched_facts/gaps. NEVER invent a fact — every fact_id\n"
+        "you cite MUST appear in the provided valid_fact_ids list. If you cannot cite,\n"
+        "omit the claim.\n"
+        "\n"
+        "Decide location_verdict ∈ {pass, review, reject} considering the user's city,\n"
+        "country, eu_remote_allowed, and onsite_radius_km AND any multi-location, hybrid,\n"
+        "or remote-policy language in the JD. Use 'reject' ONLY when the JD's location\n"
+        "requirement is clearly incompatible with the user (e.g. JD requires onsite in\n"
+        "Singapore, no remote, user in Germany). Use 'review' for ambiguity (multi-location\n"
+        "strings where one location is in scope but others aren't, occasional travel, or\n"
+        "within-country onsite outside the user's commute radius).\n"
+        "\n"
+        "Also flag any disqualifier the embedding stage missed (visa, language fluency,\n"
+        "credential_required, experience_min). Use kind='credential_required' for hard\n"
+        "education/license requirements the user does not list.\n"
+        "\n"
+        "Output JSON only, conforming exactly to the provided schema. Bound score to\n"
+        "[0, 1]. The runner clamps |score - embedding_score| to ≤ 0.2 — your value is\n"
+        "advisory, not authoritative."
+    )
+    breakdown_excerpt = {
+        "embedding_score": breakdown_json.get("embedding_score"),
+        "matched_facts": breakdown_json.get("matched_facts", [])[:10],
+        "gaps": breakdown_json.get("gaps", [])[:10],
+    }
+    user = (
+        f"Job: {job_title} @ {company}\n"
+        f"Location text: {location_text!r}\n\n"
+        f"User context:\n{_json.dumps(user_context, indent=2)}\n\n"
+        f"--- Job description (excerpt) ---\n{(jd or '')[:6000]}\n\n"
+        f"--- Embedding breakdown ---\n{_json.dumps(breakdown_excerpt, indent=2)}\n\n"
+        f"Valid fact_ids (cite only from this list):\n"
+        f"{_json.dumps(sorted(valid_fact_ids))}\n"
+    )
+    return system, user, RUBRIC_SCHEMA
