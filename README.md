@@ -1,6 +1,6 @@
 # job-agent
 
-Local, zero-cost AI job application autopilot for a master's student.
+AI job application autopilot for a master's student.
 
 Reads a LaTeX resume + a verified facts file, finds relevant jobs, filters by
 location and visa fit, tailors the resume **without** changing its structure or
