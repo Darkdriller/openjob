@@ -1,0 +1,15 @@
+{
+  "total": 3,
+  "jobPostings": [
+    {
+      "title": "Machine Learning Intern",
+      "externalPath": "/job/Zurich/Machine-Learning-Intern_R3002",
+      "locations": [
+        {"descriptor": "Zurich"},
+        {"descriptor": "Geneva"}
+      ],
+      "postedOn": "Posted 2 Weeks Ago",
+      "bulletFields": ["R3002"]
+    }
+  ]
+}

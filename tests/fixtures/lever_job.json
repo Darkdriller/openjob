@@ -1,0 +1,12 @@
+{
+  "id": "abcd-1234-efgh-5678",
+  "text": "Working Student Data Engineer",
+  "hostedUrl": "https://jobs.lever.co/exampleco/abcd-1234-efgh-5678",
+  "categories": {"location": "Berlin, Germany", "team": "Platform"},
+  "workplaceType": "hybrid",
+  "descriptionHtml": "<p>Help us build the data warehouse.</p>",
+  "additionalHtml": "<h3>Requirements</h3><ul><li>SQL</li><li>Python</li></ul>",
+  "lists": [
+    {"text": "Requirements", "content": "<ul><li>SQL</li><li>Python</li></ul>"}
+  ]
+}

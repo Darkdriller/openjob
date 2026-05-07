@@ -1,0 +1,83 @@
+# Test fixture only — NOT real user facts. Used to exercise the claim
+# checker, resume tailorer, and cover letter generator. Names/employers/dates
+# are illustrative.
+
+identity:
+  name: "Test User"
+  email: "test@example.com"
+  phone: "+49 000 0000000"
+  location: "Erlangen, Germany"
+  links:
+    github: "https://github.com/testuser"
+    linkedin: "https://linkedin.com/in/testuser"
+
+education:
+  - id: edu_msc_001
+    institution: "Some University"
+    degree: "M.Sc. Computer Science"
+    start: "2024-10"
+    end: "2026-09"
+    notes: ""
+
+experience:
+  - id: exp_ge_digital_001
+    company: "ExampleCo"
+    title: "Digital Technology Intern"
+    start: "2024-01"
+    end: "2024-07"
+    bullets:
+      - "Built a CI/CD pipeline with Jenkins to deploy artifacts to AWS ELB."
+      - "Wrote a Python data-validation tool that cut testing time by 30%."
+    tools: ["python", "jenkins", "aws"]
+
+projects:
+  - id: proj_search_001
+    name: "Search Project"
+    start: "2024"
+    end: "2024"
+    technologies: ["python", "elasticsearch", "react"]
+    bullet: "Built a search engine indexing 10k documents."
+
+skills:
+  honest:
+    - python
+    - typescript
+    - sql
+    - aws
+  learning: []
+
+languages:
+  - { code: en, level: C1 }
+  - { code: de, level: A1 }
+
+visa:
+  status: "EU master's student"
+  hours_per_week_limit: 20
+  needs_sponsorship_for_eu: false
+  needs_sponsorship_for_us: true
+
+facts:
+  - id: claim_ge_jenkins_pipeline
+    type: experience
+    claim: "Built a CI/CD pipeline with Jenkins to deploy artifacts to AWS ELB."
+    evidence: "exp_ge_digital_001 bullet 1"
+    allowed_strengthening:
+      - "Designed and implemented a Jenkins-based CI/CD pipeline that deployed artifacts to AWS ELB."
+    forbidden:
+      - "Owned the entire DevOps function."
+
+  - id: claim_ge_python_testing_tool
+    type: experience
+    claim: "Wrote a Python data-validation tool that reduced testing time by 30%."
+    evidence: "exp_ge_digital_001 bullet 2"
+    allowed_strengthening:
+      - "Built a Python testing harness that cut data-availability testing time by ~30%."
+    forbidden:
+      - "Reduced testing time by 90%."
+
+prohibited_claims_global:
+  - "led a team of"
+  - "scaled to millions"
+  - "raised $"
+  - "PhD"
+  - "10+ years of experience"

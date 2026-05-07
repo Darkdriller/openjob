@@ -1,0 +1,8 @@
+{
+  "id": 4567890,
+  "title": "Software Engineer Intern",
+  "absolute_url": "https://boards.greenhouse.io/exampleco/jobs/4567890",
+  "company_name": "Example Co",
+  "location": {"name": "Munich, Germany"},
+  "content": "<p>We are looking for an intern to work on our <strong>data platform</strong>.</p><h3>Requirements</h3><ul><li>Python</li><li>SQL</li></ul><p>This role is hybrid.</p>"
+}

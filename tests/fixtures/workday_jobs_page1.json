@@ -1,0 +1,19 @@
+{
+  "total": 3,
+  "jobPostings": [
+    {
+      "title": "Senior Software Engineer",
+      "externalPath": "/job/Munich/Senior-Software-Engineer_R3000",
+      "locationsText": "Munich, Germany",
+      "postedOn": "Posted Yesterday",
+      "bulletFields": ["R3000"]
+    },
+    {
+      "title": "Working Student Data Engineer",
+      "externalPath": "/job/Berlin/Working-Student-Data-Engineer_R3001",
+      "locationsText": "Berlin, Germany (Remote)",
+      "postedOn": "Posted 3 Days Ago",
+      "bulletFields": ["R3001"]
+    }
+  ]
+}

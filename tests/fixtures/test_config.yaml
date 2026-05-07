@@ -1,0 +1,58 @@
+# Test fixture only — NOT a real user config. Used by the test suite to
+# exercise the location/visa/ranking pipeline against an Erlangen-based
+# master's-student profile.
+
+user:
+  name: "Test User"
+  email: "test@example.com"
+  city: "Erlangen"
+  country: "DE"
+  eu_remote_allowed: true
+  onsite_radius_km: 25
+  languages: ["en", "de"]
+  work_authorization: "EU master's student residence permit, 20h/week"
+  student_status: "masters"
+  max_hours_per_week: 20
+  available_start_date: "2026-06-01"
+
+targets:
+  role_titles:
+    - "Working Student Software Engineer"
+    - "Working Student Data Engineer"
+    - "Software Engineer Intern"
+    - "Data Engineer Intern"
+    - "Machine Learning Intern"
+  industries: []
+  skills: ["python", "sql", "react", "node", "javascript", "rust", "docker", "jenkins", "terraform", "aws"]
+  excluded_keywords: ["clearance required", "us citizen only", "10+ years"]
+  minimum_match_score: 40
+  boards:
+    greenhouse: []
+    lever: []
+    ashby: []
+
+resume:
+  latex_path: "examples/sample_resume/resume.tex"
+  output_dir: "output/applications"
+
+drive:
+  sync_folder: ""
+  api: { enabled: false, folder_id: "" }
+
+tracking:
+  csv_path: "data/applications.csv"
+  sheets: { enabled: false, spreadsheet_id: "", sheet_name: "Applications" }
+
+browser:
+  profile_path: ".browser_profile"
+
+automation:
+  pause_before_submit: true
+  trusted_unattended_sites: []
+
+schedule:
+  interval_minutes: 60
+  max_jobs_per_run: 100
+
+ai:
+  backend: "stub"
