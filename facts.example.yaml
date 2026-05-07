@@ -1,0 +1,78 @@
+# Copy to facts.yaml. facts.yaml is the ONLY source of truth for any claim
+# about the user that appears in a tailored resume or cover letter.
+# facts.yaml is gitignored.
+
+identity:
+  name: "Your Name"
+  email: "you@example.com"
+  phone: "+49 000 0000000"
+  location: "City, Country"
+  links:
+    github: "https://github.com/yourhandle"
+    linkedin: "https://linkedin.com/in/yourhandle"
+    website: ""
+
+education:
+  - id: edu_msc_001
+    institution: "Your University"
+    degree: "M.Sc. Your Programme"
+    start: "2024-10"
+    end: "2026-09"
+    notes: ""
+
+experience:
+  - id: exp_role_001
+    company: "Past Employer"
+    title: "Past Role"
+    start: "2023-05"
+    end: "2023-09"
+    bullets:
+      - "Real bullet describing what you actually did, with specifics."
+      - "Another real bullet — never invent."
+    tools: ["python", "sql"]
+
+projects:
+  - id: proj_example_001
+    name: "Example Project"
+    start: "2024"
+    end: "2024"
+    technologies: ["python"]
+    bullet: "Short description of the real project you built."
+    url: "https://github.com/yourhandle/project"
+
+skills:
+  honest:
+    - python
+    - sql
+    - git
+    # ... only things you can honestly claim
+  learning: []                    # things you're studying but cannot yet claim
+
+languages:
+  - { code: en, level: C1 }
+  - { code: de, level: A1 }
+
+visa:
+  status: "EU master's student residence permit"
+  hours_per_week_limit: 20
+  needs_sponsorship_for_eu: false
+  needs_sponsorship_for_us: true
+
+facts:
+  - id: claim_example_001
+    type: experience
+    claim: "Real claim referenced from one of the experience bullets above."
+    evidence: "exp_role_001 bullet 1"
+    allowed_strengthening:
+      - "An equivalent rewording you authorise the model to use."
+    forbidden:
+      - "An exaggeration the model must never produce."
+      - "Scaled to millions of users."
+
+prohibited_claims_global:
+  - "led a team of"
+  - "scaled to millions"
+  - "raised $"
+  - "PhD"
+  - "10+ years of experience"
+  - "founder of"

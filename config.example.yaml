@@ -1,0 +1,142 @@
+# Copy to config.yaml and edit. config.yaml is gitignored.
+
+user:
+  name: "Your Name"
+  email: "you@example.com"
+  city: "Munich"                   # your home city
+  country: "DE"                    # ISO-2 country code
+  eu_remote_allowed: true
+  onsite_radius_km: 25
+  languages: ["en", "de"]
+  work_authorization: "EU master's student residence permit, 20h/week semester"
+  student_status: "masters"
+  max_hours_per_week: 20
+  available_start_date: "2026-06-01"
+
+targets:
+  role_titles:
+    - "Working Student Software Engineer"
+    - "Working Student Data Engineer"
+    - "Software Engineer Intern"
+    - "Data Engineer Intern"
+    - "Machine Learning Intern"
+  industries: []                   # empty = no preference
+  skills: ["python", "sql", "react", "docker", "aws"]
+  excluded_keywords: ["clearance required", "us citizen only", "10+ years"]
+  minimum_match_score: 40
+
+  # Companies to scan on every `job-agent run-once`. Each entry is the URL slug.
+  # Find them by visiting the company's careers page — the URL will contain
+  # the slug (e.g. `boards.greenhouse.io/<slug>`, `jobs.lever.co/<slug>`,
+  # `jobs.ashbyhq.com/<slug>`). Edit this list freely.
+  boards:
+    greenhouse:                    # boards-api.greenhouse.io/v1/boards/<slug>/jobs
+      - celonis                    # Munich
+      - n26                        # Berlin
+      - getyourguide               # Berlin
+      - mongodb                    # remote-friendly
+      - hellofresh                 # Berlin
+      - contentful                 # Berlin
+      - gitlab                     # remote-friendly
+      - helsing                    # Munich/Berlin — defense AI
+      - parloa                     # Berlin — voice/conversational AI
+      - raisin                     # Berlin — fintech
+      - flix                       # Munich — FlixBus/FlixTrain
+      - traderepublic              # Berlin — fintech
+      - solarisbank                # Berlin — banking platform
+      - konux                      # Munich — IoT/ML for rail
+      - blackforestlabs            # Freiburg — image-gen AI
+      - thoughtworks               # global remote — consultancy
+      - trivago                    # Düsseldorf — travel
+      - ionos                      # Karlsruhe — 1&1 / hosting
+    lever:                         # api.lever.co/v0/postings/<slug>
+      - mistral                    # Paris (EU)
+      - zeiss                      # Oberkochen — Carl Zeiss optics/medtech
+    ashby:                         # api.ashbyhq.com/posting-api/job-board/<slug>
+      - linear                     # remote
+      - supabase                   # remote-friendly
+      - deepl                      # Cologne — translation/NLP
+      - cohere                     # global remote — LLMs
+      - alephalpha                 # Heidelberg — LLMs
+      - langdock                   # Berlin — AI infra
+    # Workday tenants. Unlike the others, the slug alone isn't enough — each
+    # entry needs `tenant`, `wd` (data-center shard, e.g. wd1/wd3/wd5), and
+    # `site` (the external careers site). Read all three from the public
+    # *.myworkdayjobs.com URL on the company's careers page:
+    #   https://{tenant}.wd{N}.myworkdayjobs.com/{site}/...
+    # `scripts/discover_boards_deep.py` will surface these triples when it
+    # finds a Workday host.
+    workday:
+      # Each entry: tenant + wd + site (mandatory) + optional `searches` and
+      # `facets`. `searches` runs one Workday full-text query per term and
+      # dedupes — useful on large tenants where fetching the whole board only
+      # to drop almost all postings at scoring is wasteful. `facets` accepts
+      # raw Workday `appliedFacets` values, but their keys/values are
+      # tenant-specific (fetch them once via /wday/cxs/<tenant>/<site>/facets).
+      - tenant: zuehlke
+        wd: 3
+        site: Zuhlke-Careers      # ~40 postings total — fetch all
+      - tenant: ag
+        wd: 3
+        site: Airbus              # 2000+ postings — narrow with searches
+        searches:
+          - intern
+          - working student
+          - praktikum
+          - software engineer
+          - data engineer
+          - machine learning
+
+resume:
+  latex_path: "examples/sample_resume/resume.tex"
+  output_dir: "output/applications"
+
+drive:
+  # Local Drive Desktop sync folder. Set to "" to skip the local copy.
+  sync_folder: ""
+
+  # Google Drive API path — uploads into <root>/openjob/<DATE>/<Company>__<Role>__<City-id>/.
+  # Requires `[google]` extras and `job-agent setup-google` first.
+  api:
+    enabled: false
+    folder_id: ""                  # blank = Drive root
+
+tracking:
+  # Optional local CSV (mirrors the Sheet). Set "" to skip.
+  csv_path: "data/applications.csv"
+
+  # Google Sheets API. spreadsheet_id is filled in by `job-agent setup-sheet`.
+  sheets:
+    enabled: false
+    spreadsheet_id: ""
+    sheet_name: "Applications"
+
+browser:
+  profile_path: ".browser_profile"
+
+automation:
+  pause_before_submit: true
+  trusted_unattended_sites: []     # e.g. ["greenhouse.io"] — keep empty until you're sure
+
+schedule:
+  interval_minutes: 60
+  max_jobs_per_run: 100
+
+ai:
+  # Backend used to generate text. Options:
+  #   stub               — deterministic, no AI (tests + dry runs)
+  #   claude_subprocess  — fresh `claude -p` per call. Simple, no caching.
+  #   claude_code        — back-compat alias for claude_subprocess
+  #   claude_sdk         — long-lived Claude Code session via claude-agent-sdk;
+  #                         caches the system prompt across calls. Recommended.
+  #   codex              — OpenAI Codex CLI
+  backend: "stub"
+  reset_after_calls: 20            # only used by claude_sdk
+
+google:
+  # OAuth credential locations. Both gitignored.
+  # - credentials_path: download from Google Cloud Console -> APIs & Services
+  #   -> Credentials -> "OAuth client ID" -> Desktop app -> Download JSON.
+  # - token_path: created automatically on first `setup-google` run.
+  credentials_path: "credentials.json"
+  token_path: "data/google_token.json"

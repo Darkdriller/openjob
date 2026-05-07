@@ -1,0 +1,39 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{titlesec}
+
+\titleformat{\section}{\large\bfseries}{}{0em}{}[\titlerule]
+
+% Helper macros — the LaTeX guard tracks these by name.
+\newcommand{\role}[4]{\textbf{#1}, #2 \hfill {\small #3 -- #4}}
+\newcommand{\proj}[2]{\textbf{#1} \hfill {\small #2}}
+
+\begin{document}
+
+\begin{center}
+  {\LARGE \textbf{Sample Student}} \\
+  \href{mailto:sample@example.com}{sample@example.com} \textbar{} +49 000 0000000 \textbar{} Munich, Germany \\
+  \href{https://github.com/sample}{github.com/sample} \textbar{} \href{https://linkedin.com/in/sample}{linkedin.com/in/sample}
+\end{center}
+
+\section*{Education}
+\role{M.Sc. Informatics}{Technical University of Munich}{Oct 2024}{Sep 2026}
+\begin{itemize}[leftmargin=*]
+  \item Coursework: Distributed Systems, Machine Learning, Algorithm Engineering.
+\end{itemize}
+
+\section*{Projects}
+\proj{LaTeX Search Engine}{Jan 2025 -- Apr 2025}
+\begin{itemize}[leftmargin=*]
+  \item Built a search engine indexing 10k LaTeX documents using Python and Elasticsearch.
+  \item Designed a React frontend for ranked retrieval over the index.
+\end{itemize}
+
+\section*{Skills}
+\textbf{Languages:} Python, TypeScript, SQL. \\
+\textbf{Frameworks:} React, PyTorch. \\
+\textbf{Languages spoken:} English (C1), German (B1).
+
+\end{document}

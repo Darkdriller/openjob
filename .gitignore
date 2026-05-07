@@ -1,0 +1,81 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.zip 
+# Local data, generated artifacts, secrets
+data/
+*.sqlite
+*.db
+*.log
+
+# Generated PDFs and tailored LaTeX
+output/
+generated/
+
+# User config (templates kept as .example.yaml)
+config.yaml
+facts.yaml
+.env
+.env.*
+
+# Browser profile (Playwright persistent context)
+.browser_profile/
+playwright_profile/
+
+# Google Drive / OAuth tokens (if user later opts into APIs)
+token.json
+credentials.json
+*.token
+*.credentials
+
+# OS / editor cruft
+.DS_Store
+.idea/
+.vscode/
+
+# LaTeX build files
+*.aux
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.toc
+*.out
+*.bbl
+*.blg
+*.lof
+*.lot
+
+# Personal CVs / source uploads — keep out of git by default. Move to a
+# different folder (or delete this rule) if you want to commit your own
+# canonical resume.
+examples/user_resume/
+*.zip
+Resume.pdf
+
+# Raw HTTP fixtures captured live (may include private text); keep
+# the curated tests/fixtures/ ones tracked.
+fixtures_live/
+
+# Internal design / spec documents — kept local, not pushed publicly.
+AI_JOB_APPLICATION_AGENT_SPEC.md
+
+# Local notes / scratch files — kept local, not pushed publicly.
+.claude/
+CLAUDE.md
+AGENTS.md
+.cursorrules
+.cursor/
+.aider*
+.windsurfrules
+GEMINI.md
+CODEX.md
+.continue/
